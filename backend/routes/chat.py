@@ -286,6 +286,63 @@ async def get_available_genres():
 
 
 # =============================================================================
+# Story Customization Routes
+# =============================================================================
+
+class CustomizeRequest(BaseModel):
+    """Request to customize story preferences through Fixion."""
+    message: str
+    conversation_id: Optional[str] = None
+
+
+class CustomizeResponse(BaseModel):
+    """Response from Fixion with any applied changes."""
+    message: str
+    conversation_id: str
+    context_type: str = "preference_update"
+    genre: Optional[str] = None
+    changes_applied: List[str] = []
+
+
+@router.post("/customize", response_model=CustomizeResponse)
+async def customize_story(
+    request: CustomizeRequest,
+    user_id: str = Depends(get_current_user_id)
+):
+    """
+    Customize story preferences through a conversation with Fixion.
+
+    Users can change settings, characters, intensity, pacing, beat structure,
+    and more through natural language. Fixion guides them and applies changes
+    to their story bible.
+
+    Examples:
+    - "Make my stories darker"
+    - "Add a character named Rex, a grumpy retired cop"
+    - "Switch to hero's journey structure"
+    - "I want longer stories with lingering endings"
+    """
+    fixion = FixionService(user_id=user_id)
+
+    try:
+        result = await fixion.customize_story(
+            user_message=request.message,
+            conversation_id=request.conversation_id,
+        )
+
+        return CustomizeResponse(
+            message=result["message"],
+            conversation_id=result["conversation_id"],
+            context_type=result["context_type"],
+            genre=result.get("genre"),
+            changes_applied=result.get("changes_applied", []),
+        )
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# =============================================================================
 # Story Discussion Routes
 # =============================================================================
 

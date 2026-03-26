@@ -41,7 +41,7 @@ try:
 except ImportError:
     NAME_DATABASE_AVAILABLE = False
 from backend.agents import (
-    WriterAgent, StructureAgent, EditorAgent,
+    WriterAgent, StructureAgent, EditorAgent, JudgeAgent,
     WRITER_MODELS, STRUCTURE_MODELS, EDITOR_MODELS
 )
 
@@ -696,12 +696,13 @@ async def generate_standalone_story(
             beat_plan = template.to_dict()
             print(f"\n  (SSBA disabled - using generic template)")
 
-        # Step 5: WRITER - Generate first draft
+        # Step 5: WRITER - Generate first draft (with quality retry loop)
         print(f"\n{'─'*70}")
         print(f"WRITER: GENERATING FIRST DRAFT ({writer_model_info['name']})")
         print(f"{'─'*70}")
 
         writer = WriterAgent(model=writer_model)
+        max_writer_attempts = 2  # First draft + 1 retry with Judge feedback
 
         writer_result = await writer.generate(
             story_bible=story_bible,
@@ -719,6 +720,45 @@ async def generate_standalone_story(
         print(f"  Title: {writer_result.title}")
         print(f"  Word count: {writer_result.word_count}")
         print(f"  Time: {writer_result.generation_time:.2f}s")
+
+        # Step 5.5: JUDGE - Validate first draft, retry Writer if needed
+        judge = JudgeAgent()
+        judge_result = await judge.validate(
+            narrative=writer_result.narrative,
+            title=writer_result.title,
+            story_bible=story_bible,
+            beat_template=beat_plan,
+            is_cliffhanger=is_cliffhanger
+        )
+
+        print(f"\n  Judge validation: {'PASSED' if judge_result.passed else 'FAILED'} (score: {judge_result.overall_score}/10, {judge_result.validation_time:.1f}s)")
+        if judge_result.scores:
+            for criterion, score in judge_result.scores.items():
+                marker = "⚠️" if score < 6 else "✓"
+                print(f"    {marker} {criterion}: {score}/10")
+
+        if not judge_result.passed and judge_result.feedback:
+            print(f"\n  📝 Judge feedback: {judge_result.feedback[:120]}...")
+            print(f"  🔄 Retrying Writer with feedback...")
+
+            writer_result_retry = await writer.generate(
+                story_bible=story_bible,
+                beat_template=beat_plan,
+                is_cliffhanger=is_cliffhanger,
+                cameo=cameo,
+                user_preferences=story_bible.get("user_preferences"),
+                excluded_names=excluded_names,
+                judge_feedback=judge_result.feedback
+            )
+
+            if writer_result_retry.success:
+                print(f"\n  ✓ Retry draft generated")
+                print(f"    Title: {writer_result_retry.title}")
+                print(f"    Word count: {writer_result_retry.word_count}")
+                print(f"    Time: {writer_result_retry.generation_time:.2f}s")
+                writer_result = writer_result_retry
+            else:
+                print(f"  ⚠️  Retry failed, using original draft")
 
         # Step 6: EDITOR - Rewrite/polish AND validate (Opus)
         print(f"\n{'─'*70}")
@@ -899,7 +939,11 @@ async def generate_standalone_story(
                 "editor_model_name": editor_model_info["name"],
                 "template_used": template.name,
                 "used_structure_agent": use_structure_agent,
-                "tts_provider": tts_provider
+                "tts_provider": tts_provider,
+                "judge_passed": judge_result.passed if judge_result else None,
+                "judge_score": judge_result.overall_score if judge_result else None,
+                "judge_scores": judge_result.scores if judge_result else {},
+                "writer_retried": not judge_result.passed if judge_result and judge_result.feedback else False
             },
             "updated_bible": story_bible  # Contains updated used_names registry
         }

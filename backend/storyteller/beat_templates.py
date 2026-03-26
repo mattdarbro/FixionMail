@@ -2667,17 +2667,23 @@ GENRE_STRUCTURE_AFFINITY = {
 def select_varied_structure(
     genre: str,
     recent_structures: List[str] = None,
-    exclude_classic: bool = True
+    exclude_classic: bool = True,
+    structure_ratings: Dict[str, Any] = None
 ) -> str:
     """
-    Select a beat structure that provides variety.
+    Select a beat structure that provides variety, weighted by user preferences.
 
-    Avoids recently used structures and weights by genre affinity.
+    Combines three signals:
+    1. Genre affinity (static weights per genre)
+    2. Recency avoidance (don't repeat last 2 structures)
+    3. User rating history (boost structures the user rated highly, reduce low-rated ones)
 
     Args:
         genre: Current story genre
         recent_structures: List of recently used structure IDs (most recent last)
         exclude_classic: If True, don't return "classic" (use genre-specific instead)
+        structure_ratings: Dict of {structure_id: {"ratings": [...], "avg": float}}
+            from story_history, used to boost/penalize based on user feedback
 
     Returns:
         Structure ID (e.g., "bond_beats", "heros_journey")
@@ -2685,6 +2691,7 @@ def select_varied_structure(
     import random
 
     recent_structures = recent_structures or []
+    structure_ratings = structure_ratings or {}
 
     # Get all available structures (excluding classic if requested)
     available = [sid for sid in BEAT_STRUCTURES.keys() if not (exclude_classic and sid == "classic")]
@@ -2701,10 +2708,21 @@ def select_varied_structure(
     genre_lower = genre.lower().replace("-", "").replace("_", "")
     affinity = GENRE_STRUCTURE_AFFINITY.get(genre_lower, {})
 
-    # Build weighted list
+    # Build weighted list combining genre affinity + user rating history
     weighted_candidates = []
     for structure_id in candidates:
-        weight = affinity.get(structure_id, 1)  # Default weight of 1
+        base_weight = affinity.get(structure_id, 1)  # Genre affinity (default 1)
+
+        # Apply rating-based multiplier if we have user feedback
+        rating_data = structure_ratings.get(structure_id)
+        if rating_data and len(rating_data.get("ratings", [])) >= 2:
+            avg_rating = rating_data["avg"]
+            # Scale: avg 1-2 → 0.5x, avg 3 → 1.0x, avg 4 → 1.5x, avg 5 → 2.0x
+            rating_multiplier = 0.5 + (avg_rating - 1) * 0.375
+            weight = max(1, round(base_weight * rating_multiplier))
+        else:
+            weight = base_weight
+
         weighted_candidates.extend([structure_id] * weight)
 
     # Random selection from weighted list
@@ -2742,14 +2760,16 @@ def get_structure_for_story(
         if template:
             return (user_structure, template)
 
-    # Auto-select for variety
+    # Auto-select for variety, considering user rating history
     story_history = story_bible.get("story_history", {})
     recent_structures = story_history.get("recent_beat_structures", [])
+    structure_ratings = story_history.get("structure_ratings", {})
 
     selected_id = select_varied_structure(
         genre=genre,
         recent_structures=recent_structures,
-        exclude_classic=True
+        exclude_classic=True,
+        structure_ratings=structure_ratings
     )
 
     template = get_structure_template(selected_id, tier)

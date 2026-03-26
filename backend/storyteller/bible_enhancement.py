@@ -680,6 +680,17 @@ def update_story_history(
         structures.append(beat_structure)
         history["recent_beat_structures"] = structures[-10:]
 
+    # Track structure performance (rating + quality score per structure)
+    # Used by adaptive beat selection to favor structures the user enjoys
+    if beat_structure and rating is not None:
+        structure_ratings = history.get("structure_ratings", {})
+        entry = structure_ratings.get(beat_structure, {"ratings": [], "avg": 0.0})
+        entry["ratings"].append(rating)
+        entry["ratings"] = entry["ratings"][-10:]  # Keep last 10 ratings per structure
+        entry["avg"] = sum(entry["ratings"]) / len(entry["ratings"])
+        structure_ratings[beat_structure] = entry
+        history["structure_ratings"] = structure_ratings
+
     bible["story_history"] = history
 
     # Update preferences if rating provided
