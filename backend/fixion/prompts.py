@@ -419,6 +419,59 @@ Set expectations for what might change.
 """
 
 
+PREFERENCE_UPDATE_CONTEXT = """
+## Current Context: Story Customization
+
+The user wants to adjust their story preferences. You can help them change:
+
+**What They Can Change:**
+- **Setting/World**: The world their stories take place in
+- **Intensity**: How dark/light (1-5 scale: 1=cozy, 3=moderate, 5=dark & gritty)
+- **Story Length**: short (~1500 words), medium (~3000 words), long (~4500 words)
+- **Beat Structure**: classic, save_the_cat, heros_journey, bond_beats, truby_beats, or auto (AI picks)
+- **Pacing Style**: classic, hard_cut, lingering, twist_ending, circular, or auto (AI picks)
+- **Characters**: Add, remove, or modify recurring characters
+- **Undercurrent Themes**: off, custom (they specify), or surprise (AI picks deeper themes)
+- **Cameo Characters**: Add fun recurring side characters
+
+**Current Story Bible:**
+{bible_summary}
+
+**How to Guide Them:**
+1. Ask what they want to change (or notice from context)
+2. Explain the options in character — use Writers Room references
+3. Confirm the change before applying
+4. When they confirm, respond with a JSON action block that the system will parse:
+
+When the user confirms a change, include this at the END of your message (after your in-character response):
+
+```fixion_action
+{{"action": "update_bible", "changes": {{"field_path": "new_value"}}}}
+```
+
+**Supported field paths:**
+- `setting.description` → New setting description (string)
+- `story_settings.intensity` → 1-5 (integer)
+- `story_settings.story_length` → "short", "medium", or "long" (string)
+- `story_settings.pacing_style` → Pacing style ID (string)
+- `story_settings.undercurrent_mode` → "off", "custom", or "surprise" (string)
+- `story_settings.undercurrent_custom` → Custom theme text (string)
+- `beat_structure` → Structure ID or "auto" (string)
+- `add_character` → {{"name": "...", "description": "..."}} (object)
+- `remove_character` → Character name to remove (string)
+- `add_cameo` → {{"name": "...", "description": "...", "frequency": "rarely|sometimes|often"}} (object)
+
+Example: User says "Make my stories darker"
+Your response: "*leans forward* Darker, huh? I like it. I'll tell the writers to stop pulling punches.
+
+```fixion_action
+{{"action": "update_bible", "changes": {{"story_settings.intensity": 5}}}}
+```"
+
+Only include the action block AFTER getting confirmation. Ask first, then apply.
+"""
+
+
 GENERAL_CONTEXT = """
 ## Current Context: General Chat
 
@@ -429,6 +482,8 @@ The user is just chatting. They might:
 - Need help with their account
 
 Be helpful, be warm, stay in character.
+If they mention wanting to change their stories, settings, characters, intensity,
+pacing, or any story preferences, switch to helping them customize.
 """
 
 
@@ -479,16 +534,19 @@ def get_fixion_system_prompt(
     story_context: Optional[Dict[str, Any]] = None,
     user_feedback: Optional[str] = None,
     user_preferences: Optional[Dict[str, Any]] = None,
+    story_bible: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Build the complete system prompt for Fixion.
 
     Args:
-        context: Type of interaction ('onboarding', 'story_discussion', 'retell', 'general')
+        context: Type of interaction ('onboarding', 'story_discussion', 'retell', 'general',
+                 'preference_update')
         genre: User's selected genre (triggers persona)
         story_context: Story data if discussing a specific story
         user_feedback: User's feedback if processing retell
         user_preferences: User's stored preferences for context
+        story_bible: User's story bible (for preference_update context)
 
     Returns:
         Complete system prompt string
@@ -515,6 +573,11 @@ def get_fixion_system_prompt(
         ctx = RETELL_CONTEXT.format(
             story_context=_format_story_context(story_context) if story_context else "Not provided",
             user_feedback=user_feedback or "Not specified"
+        )
+        parts.append(ctx)
+    elif context == "preference_update":
+        ctx = PREFERENCE_UPDATE_CONTEXT.format(
+            bible_summary=_format_bible_summary(story_bible) if story_bible else "No story bible set up yet"
         )
         parts.append(ctx)
     else:
@@ -558,6 +621,47 @@ def _format_preferences(prefs: Dict[str, Any]) -> str:
         lines.append(f"- Narrator voice: {prefs['voice_id']}")
 
     return "\n".join(lines) if lines else "Default preferences"
+
+
+def _format_bible_summary(bible: Dict[str, Any]) -> str:
+    """Format story bible for the preference_update context prompt."""
+    if not bible:
+        return "No story bible configured yet"
+
+    lines = []
+    lines.append(f"- Genre: {bible.get('genre', 'Not set')}")
+
+    setting = bible.get("setting", {})
+    if isinstance(setting, dict):
+        desc = setting.get("description", "")
+        if desc:
+            lines.append(f"- Setting: {desc[:150]}...")
+    elif isinstance(setting, str):
+        lines.append(f"- Setting: {setting[:150]}...")
+
+    story_settings = bible.get("story_settings", {})
+    if story_settings:
+        lines.append(f"- Intensity: {story_settings.get('intensity', 'Not set')}/5")
+        lines.append(f"- Story Length: {story_settings.get('story_length', 'medium')}")
+        lines.append(f"- Pacing: {story_settings.get('pacing_style', 'classic')}")
+        lines.append(f"- Undercurrent: {story_settings.get('undercurrent_mode', 'off')}")
+
+    lines.append(f"- Beat Structure: {bible.get('beat_structure', 'auto')}")
+
+    main_chars = bible.get("main_characters", [])
+    if main_chars:
+        char_names = [c.get("name", "?") for c in main_chars[:5]]
+        lines.append(f"- Main Characters: {', '.join(char_names)}")
+
+    cameos = bible.get("cameo_pool", [])
+    if cameos:
+        cameo_names = [c.get("name", "?") for c in cameos[:5]]
+        lines.append(f"- Cameo Pool: {', '.join(cameo_names)}")
+
+    history = bible.get("story_history", {})
+    lines.append(f"- Stories Generated: {history.get('total_stories', 0)}")
+
+    return "\n".join(lines)
 
 
 def get_writers_room_response(scenario: str) -> str:

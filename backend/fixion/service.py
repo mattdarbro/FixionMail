@@ -5,6 +5,8 @@ Handles the core chat functionality for Fixion, including
 message processing, context management, and LLM integration.
 """
 
+import json
+import re
 from typing import Optional, Dict, Any, List, AsyncGenerator
 from datetime import datetime, timezone
 from uuid import UUID
@@ -105,12 +107,21 @@ class FixionService:
         if story_id:
             story_context = await self.story_service.get_by_id(story_id)
 
+        # Route preference_update context to the dedicated customization handler
+        if context_type == "preference_update":
+            return await self.customize_story(
+                user_message=user_message,
+                conversation_id=conversation_id,
+            )
+
         # Build system prompt
+        story_bible = user.get("story_bible", {}) if user else {}
         system_prompt = get_fixion_system_prompt(
             context=context_type,
             genre=genre,
             story_context=story_context,
             user_preferences=preferences,
+            story_bible=story_bible,
         )
 
         # Get conversation history
@@ -227,6 +238,188 @@ class FixionService:
         await self.conversation_service.add_message(
             conversation_id, "assistant", assistant_message
         )
+
+    # =========================================================================
+    # Story Customization Methods
+    # =========================================================================
+
+    async def customize_story(
+        self,
+        user_message: str,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Handle interactive story customization through Fixion chat.
+
+        Users can change settings, characters, intensity, pacing, etc.
+        Fixion guides them through changes and emits action blocks that
+        the system parses to apply bible updates.
+
+        Args:
+            user_message: The user's customization request
+            conversation_id: Existing conversation ID to continue
+
+        Returns:
+            Response dict with message, applied changes, and conversation_id
+        """
+        # Get user and their current bible
+        user = await self.user_service.get_by_id(self.user_id) if self.user_id else None
+        story_bible = user.get("story_bible", {}) if user else {}
+        genre = user.get("current_genre") if user else None
+
+        # Get or create conversation
+        if conversation_id:
+            conversation = await self.conversation_service.get_by_id(conversation_id)
+            if not conversation:
+                conversation = await self.conversation_service.create(
+                    self.user_id, "preference_update"
+                )
+        else:
+            conversation = await self.conversation_service.get_or_create_active(
+                self.user_id, "preference_update"
+            )
+
+        conversation_id = conversation["id"]
+
+        # Build system prompt with bible context
+        system_prompt = get_fixion_system_prompt(
+            context="preference_update",
+            genre=genre,
+            user_preferences=user.get("preferences", {}) if user else {},
+            story_bible=story_bible,
+        )
+
+        # Get conversation history
+        history = await self.conversation_service.get_messages_for_llm(
+            conversation_id, limit=20
+        )
+
+        # Build messages
+        messages = [SystemMessage(content=system_prompt)]
+        for msg in history:
+            if msg["role"] == "user":
+                messages.append(HumanMessage(content=msg["content"]))
+            else:
+                messages.append(AIMessage(content=msg["content"]))
+        messages.append(HumanMessage(content=user_message))
+
+        # Generate response
+        response = await self.llm.ainvoke(messages)
+        assistant_message = response.content
+
+        # Parse any fixion_action blocks from the response
+        actions = self._parse_fixion_actions(assistant_message)
+        applied_changes = []
+
+        if actions and story_bible:
+            for action in actions:
+                if action.get("action") == "update_bible":
+                    changes = action.get("changes", {})
+                    story_bible = self._apply_bible_changes(story_bible, changes)
+                    applied_changes.extend(list(changes.keys()))
+
+            # Save updated bible
+            if applied_changes and self.user_id:
+                await self.user_service.update_story_bible(self.user_id, story_bible)
+
+        # Strip the action blocks from the visible message
+        visible_message = self._strip_fixion_actions(assistant_message)
+
+        # Save messages
+        await self.conversation_service.add_message(
+            conversation_id, "user", user_message
+        )
+        await self.conversation_service.add_message(
+            conversation_id, "assistant", visible_message
+        )
+
+        return {
+            "message": visible_message,
+            "conversation_id": conversation_id,
+            "context_type": "preference_update",
+            "genre": genre,
+            "changes_applied": applied_changes,
+            "updated_bible": story_bible if applied_changes else None,
+        }
+
+    def _parse_fixion_actions(self, message: str) -> List[Dict[str, Any]]:
+        """Parse fixion_action JSON blocks from Fixion's response."""
+        actions = []
+        pattern = r"```fixion_action\s*\n(.*?)\n```"
+        matches = re.findall(pattern, message, re.DOTALL)
+
+        for match in matches:
+            try:
+                action = json.loads(match.strip())
+                if isinstance(action, dict) and "action" in action:
+                    actions.append(action)
+            except json.JSONDecodeError:
+                continue
+
+        return actions
+
+    def _strip_fixion_actions(self, message: str) -> str:
+        """Remove fixion_action blocks from the visible message."""
+        pattern = r"\s*```fixion_action\s*\n.*?\n```\s*"
+        return re.sub(pattern, "", message, flags=re.DOTALL).strip()
+
+    def _apply_bible_changes(
+        self, bible: Dict[str, Any], changes: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Apply changes from a fixion_action to the story bible.
+
+        Supports dotted paths (e.g., "story_settings.intensity") and
+        special actions (add_character, remove_character, add_cameo).
+        """
+        for field_path, value in changes.items():
+            # Special actions
+            if field_path == "add_character":
+                chars = bible.get("main_characters", [])
+                if isinstance(value, dict) and value.get("name"):
+                    chars.append({
+                        "name": value["name"],
+                        "role": value.get("description", "New character"),
+                        "age_range": value.get("age_range", "adult"),
+                        "key_traits": value.get("key_traits", ["resourceful"]),
+                        "defining_characteristic": value.get("defining_characteristic", "Distinctive presence"),
+                        "background": value.get("background", "Recently introduced"),
+                        "motivation": value.get("motivation", "Part of the story"),
+                        "voice": value.get("voice", "distinctive"),
+                    })
+                    bible["main_characters"] = chars
+                continue
+
+            if field_path == "remove_character":
+                chars = bible.get("main_characters", [])
+                bible["main_characters"] = [
+                    c for c in chars
+                    if c.get("name", "").lower() != str(value).lower()
+                ]
+                continue
+
+            if field_path == "add_cameo":
+                cameos = bible.get("cameo_pool", [])
+                if isinstance(value, dict) and value.get("name"):
+                    cameos.append({
+                        "name": value["name"],
+                        "description": value.get("description", ""),
+                        "frequency": value.get("frequency", "sometimes"),
+                        "appearances": 0,
+                    })
+                    bible["cameo_pool"] = cameos
+                continue
+
+            # Dotted path navigation (e.g., "story_settings.intensity")
+            parts = field_path.split(".")
+            target = bible
+            for part in parts[:-1]:
+                if part not in target:
+                    target[part] = {}
+                target = target[part]
+            target[parts[-1]] = value
+
+        return bible
 
     # =========================================================================
     # Onboarding Methods
